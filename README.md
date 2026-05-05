@@ -10,6 +10,8 @@ JAX has `hyp2f1` but PyTorch, CuPy, and MLX do not. This package fills the gap f
 - **`hyp1f1(a, b, z)`** -- Confluent (Kummer) hypergeometric function 1F1
 - **`hyp0f1(b, z)`** -- Bessel-related hypergeometric function 0F1
 - Fully vectorized: compute over arrays of parameters simultaneously on GPU
+- **Fused Metal kernel** for the Taylor series: 1 GPU dispatch instead of
+  ~200 ops, ~5x faster than the pure-MLX op path on small/medium arrays
 - Numerically stable via log-gamma Pochhammer symbols
 - Analytic continuation for |z| >= 1 using linear transformation formulas
 - Pure MLX -- no SciPy runtime dependency
@@ -74,18 +76,27 @@ def growth_factor(a, omega_m=0.3):
 python -m mlx_hyp2f1.benchmark
 ```
 
-Measured on Apple M1 Max (MLX 0.31.1, SciPy 1.16.2, float32 vs float64 reference):
+Measured on Apple M1 Max (MLX 0.31.1, SciPy 1.16.2, float32 vs float64
+reference) -- with the fused Metal kernel:
 
 | N         | MLX (ms) | SciPy (ms) | Speedup | Max rel err |
 |----------:|---------:|-----------:|--------:|------------:|
-|       100 |    52.16 |       0.07 |   0.00x |    8.53e-07 |
-|     1,000 |    55.14 |       0.20 |   0.00x |    1.19e-06 |
-|    10,000 |    54.46 |       1.75 |   0.03x |    1.51e-06 |
-|   100,000 |    58.06 |      17.43 |   0.30x |    1.96e-06 |
-| 1,000,000 |   122.20 |     171.85 |   1.41x |           - |
-| 5,000,000 |   695.89 |     923.93 |   1.33x |           - |
+|       100 |     8.10 |       0.06 |   0.01x |    1.92e-06 |
+|     1,000 |     7.50 |       0.20 |   0.03x |    2.17e-06 |
+|    10,000 |     7.23 |       1.73 |   0.24x |    2.57e-06 |
+|   100,000 |     7.51 |      17.05 |   2.27x |    2.67e-06 |
+| 1,000,000 |    22.56 |     167.65 |   7.43x |    2.95e-06 |
+| 5,000,000 |   133.17 |     838.77 |   6.30x |    3.10e-06 |
+|10,000,000 |   289.64 |   1,712.08 |   5.91x |    3.10e-06 |
 
-Break-even with SciPy is around N ~ 1M points -- below that, the GPU dispatch overhead (~50 ms) dominates and SciPy wins. The real benefit appears when `hyp2f1` is called inside a larger MLX graph (e.g. cosmological growth factor inside an MLX-based sampler) so the launch cost amortizes. See [`benchmark_results.md`](benchmark_results.md) for full results, 1F1/0F1 numbers, and accuracy details.
+The fused Metal kernel cuts launch overhead from ~50 ms (200 op dispatches)
+to ~7 ms (1 dispatch).  SciPy crossover is now at N≈100k, and at 1M+ points
+mlx-hyp2f1 is **5-7x** faster than SciPy.  Below ~50k points SciPy still
+wins because even one GPU launch costs more than SciPy's CPU loop.
+
+See [`benchmark_results.md`](benchmark_results.md) for full results, the
+MLX→MLX comparison table (5x speedup vs the pre-fusion op path), 1F1/0F1
+numbers, and accuracy details.
 
 ## Testing
 

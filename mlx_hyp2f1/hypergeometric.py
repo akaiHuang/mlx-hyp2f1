@@ -16,6 +16,21 @@ import math
 import mlx.core as mx
 from typing import Union
 
+# Optional fused Metal kernels.  If unavailable (e.g. CPU-only build, very old
+# MLX without `mx.fast.metal_kernel`), we fall back to the pure-MLX op path.
+try:
+    from mlx_hyp2f1.metal_kernels import (
+        hyp2f1_metal_series,
+        hyp1f1_metal_series,
+        hyp0f1_metal_series,
+        metal_available,
+    )
+    _HAS_METAL_KERNELS = True
+except Exception:  # pragma: no cover -- graceful degradation
+    _HAS_METAL_KERNELS = False
+    def metal_available() -> bool:
+        return False
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -174,6 +189,35 @@ def hyp2f1(a: Numeric, b: Numeric, c: Numeric, z: Numeric) -> mx.array:
 
     abs_z = mx.abs(z)
 
+    # --- Fast path: fused Metal kernel for the entire |z| < 1 Taylor series --
+    # The kernel collapses ~200 op dispatches into 1 launch.  It still runs
+    # to 200 iterations with early-termination on relative magnitude, which
+    # is tight enough for float32 over the whole |z| < 0.95 band.  We keep
+    # the |z| >= 0.95 / Pfaff branches on the Python path (unchanged).
+    if _HAS_METAL_KERNELS and metal_available():
+        # Materialize so the kernel sees real broadcast values, not strides.
+        a_c = mx.contiguous(a)
+        b_c = mx.contiguous(b)
+        c_c = mx.contiguous(c)
+        # For the Pfaff branch we still need the Python series, but we
+        # only fall through to it when |z| > 0.95; otherwise the Metal
+        # kernel handles all in-range points (including z<0 which the
+        # Python path used to send through Pfaff).
+        # Cap |z| to 0.999 inside the kernel-fed input so Pfaff branch
+        # (taken on |z| >= 0.999) doesn't see runaway iterates.
+        z_safe = mx.where(abs_z < 0.999, z, mx.zeros_like(z))
+        z_safe = mx.contiguous(z_safe)
+        result_metal = hyp2f1_metal_series(a_c, b_c, c_c, z_safe)
+
+        # Pfaff fallback for |z| >= 0.999 (and the z near 1 guard).
+        z_pfaff = mx.where(mx.abs(z - 1.0) < 0.01, mx.ones_like(z) * 0.5, z)
+        result_pfaff = _hyp2f1_pfaff(a, b, c, z_pfaff)
+
+        result = mx.where(abs_z < 0.999, result_metal, result_pfaff)
+        result = mx.where(abs_z < 1e-30, mx.ones_like(result), result)
+        return result
+
+    # --- Pure-MLX op fallback ---------------------------------------------
     # Region 1: |z| <= 0.5 -- direct series (fast convergence)
     result_direct = _hyp2f1_series(a, b, c, z)
 
@@ -182,17 +226,12 @@ def hyp2f1(a: Numeric, b: Numeric, c: Numeric, z: Numeric) -> mx.array:
     result_slow = _hyp2f1_series_slow(a, b, c, z_ser2)
 
     # Region 3: z < -0.5 or |z| >= 1 -- Pfaff transformation
-    # z/(z-1) maps: z=-1 -> 0.5, z=-inf -> 1, z=2 -> 2, z=1.5 -> 3
-    # For z < 0, |z/(z-1)| < |z| always (better convergence)
-    # For z > 1, z/(z-1) > 0 and we can combine with Euler if needed
-    # Guard: avoid z = 1 exactly (division issues in Pfaff)
     z_pfaff = mx.where(mx.abs(z - 1.0) < 0.01, mx.ones_like(z) * 0.5, z)
     result_pfaff = _hyp2f1_pfaff(a, b, c, z_pfaff)
 
     # Select by region
     use_direct = abs_z <= 0.5
     use_slow = (z > 0.5) & (z < 1.0)
-    # Everything else (z <= -0.5 or |z| >= 1): Pfaff
 
     result = mx.where(use_direct, result_direct,
                       mx.where(use_slow, result_slow, result_pfaff))
@@ -266,6 +305,22 @@ def hyp1f1(a: Numeric, b: Numeric, z: Numeric) -> mx.array:
     b = mx.broadcast_to(b, shape)
     z = mx.broadcast_to(z, shape)
 
+    if _HAS_METAL_KERNELS and metal_available():
+        a_c = mx.contiguous(a)
+        b_c = mx.contiguous(b)
+        # For |z| > 50, route through Kummer in series-friendly form: feed -z.
+        use_kummer = z > 50.0
+        z_for_direct = mx.where(use_kummer, mx.zeros_like(z), z)
+        z_for_kummer = mx.where(use_kummer, -z, mx.zeros_like(z))
+        # Direct series.
+        res_direct = hyp1f1_metal_series(a_c, b_c, mx.contiguous(z_for_direct))
+        # Kummer: 1F1(a;b;z) = exp(z) * 1F1(b-a;b;-z).
+        res_kummer = mx.exp(z) * hyp1f1_metal_series(
+            mx.contiguous(b - a), b_c, mx.contiguous(z_for_kummer))
+        result = mx.where(use_kummer, res_kummer, res_direct)
+        result = mx.where(mx.abs(z) < 1e-30, mx.ones_like(result), result)
+        return result
+
     result_direct = _hyp1f1_series(a, b, z)
     result_kummer = _hyp1f1_large_z(a, b, z)
 
@@ -325,6 +380,11 @@ def hyp0f1(b: Numeric, z: Numeric) -> mx.array:
     shape = mx.broadcast_shapes(b.shape, z.shape)
     b = mx.broadcast_to(b, shape)
     z = mx.broadcast_to(z, shape)
+
+    if _HAS_METAL_KERNELS and metal_available():
+        result = hyp0f1_metal_series(mx.contiguous(b), mx.contiguous(z))
+        result = mx.where(mx.abs(z) < 1e-30, mx.ones_like(result), result)
+        return result
 
     result = _hyp0f1_series(b, z)
 
