@@ -74,6 +74,19 @@ def growth_factor(a, omega_m=0.3):
 python -m mlx_hyp2f1.benchmark
 ```
 
+Measured on Apple M1 Max (MLX 0.31.1, SciPy 1.16.2, float32 vs float64 reference):
+
+| N         | MLX (ms) | SciPy (ms) | Speedup | Max rel err |
+|----------:|---------:|-----------:|--------:|------------:|
+|       100 |    52.16 |       0.07 |   0.00x |    8.53e-07 |
+|     1,000 |    55.14 |       0.20 |   0.00x |    1.19e-06 |
+|    10,000 |    54.46 |       1.75 |   0.03x |    1.51e-06 |
+|   100,000 |    58.06 |      17.43 |   0.30x |    1.96e-06 |
+| 1,000,000 |   122.20 |     171.85 |   1.41x |           - |
+| 5,000,000 |   695.89 |     923.93 |   1.33x |           - |
+
+Break-even with SciPy is around N ~ 1M points -- below that, the GPU dispatch overhead (~50 ms) dominates and SciPy wins. The real benefit appears when `hyp2f1` is called inside a larger MLX graph (e.g. cosmological growth factor inside an MLX-based sampler) so the launch cost amortizes. See [`benchmark_results.md`](benchmark_results.md) for full results, 1F1/0F1 numbers, and accuracy details.
+
 ## Testing
 
 ```bash
